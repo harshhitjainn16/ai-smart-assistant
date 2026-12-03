@@ -1,0 +1,11 @@
+﻿__pycache__/
+*.py[cod]
+*.class
+.venv/
+venv/
+env/
+.env
+.streamlit/
+*.log
+.DS_Store
+Thumbs.db

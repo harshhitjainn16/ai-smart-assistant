@@ -1,58 +1,263 @@
-import re
+import json
 import math
+import os
+import random
+import re
+import urllib.error
+import urllib.request
+import zipfile
 from collections import Counter
 from io import BytesIO
+from pathlib import Path
 from typing import Dict, List
+from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
 import streamlit as st
-import pymupdf
-import plotly.express as px
-import plotly.graph_objects as go
-from docx import Document
-from pypdf import PdfReader
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import letter
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.lib.units import inch
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+try:
+    import pymupdf
+except ImportError:
+    pymupdf = None
+
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None
+
+try:
+    import pdfplumber
+except ImportError:
+    pdfplumber = None
+
+try:
+    import pypdfium2
+except ImportError:
+    pypdfium2 = None
+
+try:
+    from docx import Document
+except ImportError:
+    Document = None
 
 
 STOPWORDS = {
-    "about", "after", "again", "also", "and", "are", "because", "been",
-    "before", "being", "between", "both", "but", "can", "could", "does",
-    "during", "each", "for", "from", "had", "has", "have", "into", "its",
-    "more", "most", "not", "often", "only", "other", "our", "over", "same",
-    "should", "some", "such", "than", "that", "their", "there", "these",
-    "they", "this", "those", "through", "under", "very", "was", "were",
-    "which", "with", "would", "your", "you",
+    "about", "above", "after", "again", "against", "all", "also", "among", "and",
+    "any", "are", "because", "been", "before", "being", "below", "between", "both",
+    "but", "can", "could", "does", "doing", "down", "during", "each", "either",
+    "even", "every", "few", "for", "from", "further", "had", "has", "have",
+    "having", "here", "how", "however", "into", "its", "itself", "just", "like",
+    "made", "make", "many", "may", "might", "more", "most", "much", "must",
+    "need", "not", "now", "often", "only", "other", "our", "out", "over", "own",
+    "same", "should", "since", "some", "such", "than", "that", "the", "their",
+    "them", "then", "there", "these", "they", "this", "those", "through", "thus",
+    "under", "until", "used", "using", "very", "was", "well", "were", "what",
+    "when", "where", "which", "while", "who", "why", "will", "with", "within",
+    "without", "would", "your", "you",
 }
 
 
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•●▪◦‣\-–—*]|\d+[.)]|[a-zA-Z][.)])\s+")
+
+
+def _normalize_note_lines(text: str) -> List[str]:
+    """Normalize PDF/DOCX line breaks by joining soft-wrapped lines while keeping headings and bullets."""
+    raw_lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
+    merged: List[str] = []
+    for line in raw_lines:
+        if not line:
+            if merged and merged[-1] != "":
+                merged.append("")
+            continue
+        is_bullet = bool(_BULLET_PREFIX_RE.match(line))
+        clean_line = _BULLET_PREFIX_RE.sub("", line).strip() if is_bullet else line
+        if (
+            merged
+            and merged[-1] != ""
+            and not is_bullet
+            and not is_heading(merged[-1])
+            and not is_heading(clean_line)
+            and not merged[-1].endswith((".", "!", "?", ":"))
+        ):
+            merged[-1] = f"{merged[-1]} {clean_line}"
+        else:
+            merged.append(clean_line)
+    return [line for line in merged if line]
+
+
 def split_sentences(text: str) -> List[str]:
-    """Return useful sentence-sized pieces from uploaded notes."""
-    pieces = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
-    return [piece.strip(" -\t") for piece in pieces if len(piece.strip()) > 20]
+    """Return clean, readable sentence-sized statements from uploaded notes."""
+    normalized = "\n".join(_normalize_note_lines(text))
+    pieces = [
+        _BULLET_PREFIX_RE.sub("", piece).strip(" -\t•●▪◦")
+        for piece in re.split(r"(?<=[.!?])\s+|\n+", normalized.strip())
+    ]
+    long_pieces = [piece for piece in pieces if len(piece) > 20]
+    if long_pieces:
+        return long_pieces
+    return [piece for piece in pieces if len(piece) > 8 and len(piece.split()) >= 2]
+
+
+def _decode_text_bytes(file_bytes: bytes) -> str:
+    """Decode plain text bytes handling UTF-16 and UTF-8 BOMs cleanly."""
+    if file_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return file_bytes.decode("utf-16", errors="replace").strip()
+    return file_bytes.decode("utf-8-sig", errors="replace").strip()
+
+
+def _extract_pdf_text(file_bytes: bytes) -> str:
+    """Extract text from PDF bytes using available PDF backends."""
+    has_backend = any((pymupdf, PdfReader, pdfplumber, pypdfium2))
+    if not has_backend:
+        raise RuntimeError(
+            "PDF reading requires PyMuPDF, pypdf, pdfplumber, or pypdfium2. "
+            "Install dependencies with: pip install -r requirements.txt"
+        )
+
+    last_error = None
+
+    if pymupdf is not None:
+        try:
+            with pymupdf.open(stream=file_bytes, filetype="pdf") as document:
+                if document.needs_pass:
+                    raise ValueError("This PDF is password-protected. Upload an unlocked copy.")
+                text = "\n".join(page.get_text("text") for page in document).strip()
+                if text:
+                    return text
+        except ValueError:
+            raise
+        except Exception as error:
+            last_error = error
+
+    if PdfReader is not None:
+        try:
+            reader = PdfReader(BytesIO(file_bytes))
+            if getattr(reader, "is_encrypted", False):
+                raise ValueError("This PDF is password-protected. Upload an unlocked copy.")
+            text = "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+            if text:
+                return text
+        except ValueError:
+            raise
+        except Exception as error:
+            last_error = error
+
+    if pdfplumber is not None:
+        try:
+            with pdfplumber.open(BytesIO(file_bytes)) as pdf:
+                text = "\n".join((page.extract_text() or "") for page in pdf.pages).strip()
+                if text:
+                    return text
+        except Exception as error:
+            if "password" in str(error).lower() or "encrypt" in str(error).lower():
+                raise ValueError("This PDF is password-protected. Upload an unlocked copy.") from error
+            last_error = error
+
+    if pypdfium2 is not None:
+        pdf = None
+        try:
+            pdf = pypdfium2.PdfDocument(file_bytes)
+            pages_text = []
+            for page in pdf:
+                textpage = page.get_textpage()
+                try:
+                    pages_text.append(textpage.get_text_range() or "")
+                finally:
+                    textpage.close()
+                page.close()
+            text = "\n".join(pages_text).strip()
+            if text:
+                return text
+        except Exception as error:
+            if "password" in str(error).lower():
+                raise ValueError("This PDF is password-protected. Upload an unlocked copy.") from error
+            last_error = error
+        finally:
+            if pdf is not None:
+                pdf.close()
+
+    if last_error is not None:
+        raise ValueError(f"Could not extract readable text from this PDF ({last_error}).")
+    return ""
+
+
+def _extract_docx_text(file_bytes: bytes) -> str:
+    """Extract text from DOCX bytes using python-docx or built-in XML fallback."""
+    if Document is not None:
+        document = Document(BytesIO(file_bytes))
+        parts = [paragraph.text for paragraph in document.paragraphs if paragraph.text.strip()]
+        for table in document.tables:
+            for row in table.rows:
+                row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+                if row_text:
+                    parts.append(row_text)
+        return "\n".join(parts).strip()
+
+    with zipfile.ZipFile(BytesIO(file_bytes)) as archive:
+        if "word/document.xml" not in archive.namelist():
+            raise ValueError("Invalid DOCX file: word/document.xml was not found.")
+        xml_bytes = archive.read("word/document.xml")
+    root = ET.fromstring(xml_bytes)
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    paragraphs = []
+    for paragraph in root.findall(".//w:p", ns):
+        texts = [node.text for node in paragraph.findall(".//w:t", ns) if node.text]
+        if texts:
+            paragraphs.append("".join(texts).strip())
+    return "\n".join(p for p in paragraphs if p).strip()
+
+
+def _extract_doc_text(file_bytes: bytes) -> str:
+    """Extract text from legacy .doc files (ZIP/DOCX, RTF, HTML, or printable text fallback)."""
+    if file_bytes.startswith(b"PK"):
+        return _extract_docx_text(file_bytes)
+    stripped = file_bytes.lstrip()
+    if stripped.startswith(b"{\\rtf"):
+        text = _decode_text_bytes(file_bytes)
+        text = re.sub(r"\\par[d]?\b", "\n", text)
+        text = re.sub(r"\\'[0-9a-fA-F]{2}", " ", text)
+        text = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", text)
+        text = re.sub(r"[{}]", "", text)
+        return re.sub(r"\n{3,}", "\n\n", text).strip()
+    if stripped[:256].lower().startswith((b"<html", b"<!doctype html", b"<?xml")):
+        text = _decode_text_bytes(file_bytes)
+        text = re.sub(r"<[^>]+>", " ", text)
+        return re.sub(r"\s+", " ", text).strip()
+    # Best-effort extraction of readable runs from legacy binary .doc files
+    utf16_chunks = re.findall(rb"(?:[\x20-\x7e]\x00){8,}", file_bytes)
+    if utf16_chunks:
+        text = "\n".join(chunk.decode("utf-16-le", errors="ignore").strip() for chunk in utf16_chunks)
+        if len(text.split()) >= 10:
+            return text.strip()
+    ascii_chunks = re.findall(rb"[\x20-\x7e\r\n\t]{20,}", file_bytes)
+    filtered = [
+        chunk.decode("latin-1", errors="ignore").strip()
+        for chunk in ascii_chunks
+        if not any(tag in chunk for tag in (b"Microsoft", b"Root Entry", b"WordDocument", b"Normal.dotm"))
+    ]
+    if filtered:
+        candidate = "\n".join(filtered).strip()
+        if len(candidate.split()) >= 10:
+            return candidate
+    raise ValueError(
+        "Legacy binary .doc files cannot be reliably parsed. Please save the file as .docx or .pdf and upload again."
+    )
 
 
 def extract_text_from_bytes(file_name: str, file_bytes: bytes) -> str:
     """Extract complete plain text from a supported study-note file."""
+    if "." not in file_name:
+        raise ValueError("File must have an extension (.txt, .md, .pdf, .docx, or .doc).")
     file_type = file_name.lower().rsplit(".", 1)[-1]
-    if file_type == "txt":
-        return file_bytes.decode("utf-8", errors="replace").strip()
+    if file_type in ("txt", "md"):
+        return _decode_text_bytes(file_bytes)
     if file_type == "pdf":
-        document = pymupdf.open(stream=file_bytes, filetype="pdf")
-        if document.needs_pass:
-            raise ValueError("This PDF is password-protected. Upload an unlocked copy.")
-        text = "\n".join(page.get_text("text") for page in document).strip()
-        if not text:
-            reader = PdfReader(BytesIO(file_bytes))
-            text = "\n".join(page.extract_text() or "" for page in reader.pages).strip()
-        return text
+        return _extract_pdf_text(file_bytes)
     if file_type == "docx":
-        document = Document(BytesIO(file_bytes))
-        return "\n".join(paragraph.text for paragraph in document.paragraphs).strip()
-    return ""
+        return _extract_docx_text(file_bytes)
+    if file_type == "doc":
+        return _extract_doc_text(file_bytes)
+    raise ValueError(f"Unsupported file format '.{file_type}'. Please upload a TXT, MD, PDF, DOCX, or DOC file.")
 
 
 def extract_uploaded_text(uploaded_file) -> str:
@@ -66,16 +271,51 @@ def extract_keywords(text: str, limit: int = 10) -> List[str]:
     return [word for word, _ in counts.most_common(limit)]
 
 
-def extract_topics(text: str, limit: int = 5) -> List[str]:
+def _clean_heading_title(line: str) -> str:
+    """Format a detected heading line cleanly."""
+    clean = re.sub(r"^\s*#+\s*", "", line).strip()
+    return clean.rstrip(":").strip()
+
+
+def extract_topics(text: str, limit: int = 8) -> List[str]:
+    topics: List[str] = []
+    for section in extract_topic_sections(text):
+        title = _clean_heading_title(section["title"])
+        if title and title.lower() != "chapter overview" and title not in topics:
+            topics.append(title)
+        if len(topics) >= limit:
+            return topics[:limit]
+
     sentences = split_sentences(text)
-    topics = []
     for sentence in sentences:
         words = extract_keywords(sentence, 2)
         if words:
             topic = " ".join(word.title() for word in words)
             if topic not in topics:
                 topics.append(topic)
+        if len(topics) >= limit:
+            break
     return topics[:limit]
+
+
+def _score_sentences(sentences: List[str], keywords: List[str]) -> List[tuple]:
+    """Rank sentences from the source notes by keyword relevance and informational cues."""
+    keyword_weights = {word: max(1, len(keywords) - idx) for idx, word in enumerate(keywords)}
+    cue_re = re.compile(
+        r"\b(is|are|refers to|means|defined as|important|key|mainly|provides|enables|used to|helps|difference|whereas|example|such as|because|therefore)\b",
+        re.I,
+    )
+    ranked = []
+    for index, sentence in enumerate(sentences):
+        words = set(re.findall(r"[A-Za-z][A-Za-z'-]{3,}", sentence.lower()))
+        if len(words) < 3:
+            continue
+        kw_score = sum(keyword_weights.get(w, 0) for w in words) / math.sqrt(len(words))
+        cue_bonus = 2.0 if cue_re.search(sentence) else 0.0
+        length_bonus = 1.0 if 7 <= len(sentence.split()) <= 32 else 0.0
+        ranked.append((kw_score + cue_bonus + length_bonus, -index, index, sentence))
+    ranked.sort(reverse=True)
+    return ranked
 
 
 def make_summary(text: str, sentence_count: int = 3) -> str:
@@ -83,15 +323,12 @@ def make_summary(text: str, sentence_count: int = 3) -> str:
     if not sentences:
         return "Add more detailed text to generate a summary."
 
-    keywords = set(extract_keywords(text, 12))
-    scored = []
-    for index, sentence in enumerate(sentences):
-        words = set(re.findall(r"[A-Za-z][A-Za-z'-]{3,}", sentence.lower()))
-        score = len(words & keywords) / max(len(words), 1)
-        scored.append((score, -index, sentence))
-    selected = [item[2] for item in sorted(scored, reverse=True)[:sentence_count]]
-    ordered = [sentence for sentence in sentences if sentence in selected]
-    return " ".join(ordered)
+    keywords = extract_keywords(text, 15)
+    ranked = _score_sentences(sentences, keywords)
+    chosen_indices = sorted(item[2] for item in ranked[:sentence_count])
+    if not chosen_indices:
+        return " ".join(sentences[:sentence_count])
+    return " ".join(sentences[idx] for idx in chosen_indices)
 
 
 KNOWN_TOPIC_PHRASES = (
@@ -101,46 +338,103 @@ KNOWN_TOPIC_PHRASES = (
 )
 
 
+HEADING_MINOR_WORDS = {
+    "a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "vs", "with",
+}
+
+
 def is_heading(line: str) -> bool:
-    """Detect common PDF/DOCX heading styles without discarding body text."""
-    clean = re.sub(r"^\s*(?:\d+(?:\.\d+)*[.)]?\s+|[A-Z][.)]\s+)", "", line).strip()
+    """Detect common PDF/DOCX/Markdown heading styles without discarding body text."""
+    stripped = line.strip()
+    if stripped.startswith("#"):
+        clean_md = stripped.lstrip("#").strip()
+        return 1 <= len(clean_md.split()) <= 12 and len(clean_md) <= 100
+    clean = re.sub(r"^\s*(?:\d+(?:\.\d+)*[.)]?\s+|[A-Z][.)]\s+)", "", stripped).strip()
     words = clean.split()
-    if not 1 < len(words) <= 14 or len(clean) > 100:
+    if clean.endswith(":") and 1 <= len(words) <= 8 and len(clean) <= 80:
+        return True
+    if not 1 < len(words) <= 10 or len(clean) > 90:
         return False
-    if clean.endswith((".", "!", "?", ":")):
+    if clean.endswith((".", "!", "?", ",", ";")):
         return False
     uppercase_ratio = sum(character.isupper() for character in clean if character.isalpha())
     letter_count = sum(character.isalpha() for character in clean)
-    title_case = all(word[:1].isupper() for word in words if word[:1].isalpha())
-    return bool(letter_count and uppercase_ratio / letter_count > .55) or title_case
+    alpha_words = [word for word in words if any(ch.isalpha() for ch in word)]
+    title_case = bool(alpha_words) and alpha_words[0][:1].isupper() and all(
+        word[:1].isupper() or word.lower() in HEADING_MINOR_WORDS
+        for word in alpha_words
+    )
+    return bool(letter_count and uppercase_ratio / letter_count > .60) or title_case
+
+
+def _clean_extracted_text(text: str) -> str:
+    """Remove common PDF/DOCX artifacts like hyphenated wraps, page numbers, and citation noise."""
+    cleaned = re.sub(r"([A-Za-z])-\s*\n\s*([A-Za-z])", r"\1\2", text)
+    lines = []
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            lines.append("")
+            continue
+        if re.match(r"^(?:page\s+)?\d+(?:\s*/\s*\d+)?$", line, re.I):
+            continue
+        if re.match(r"^https?://\S+$", line, re.I):
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _condense_sentence(sentence: str) -> str:
+    """Turn a raw textbook sentence into a cleaner, concise study bullet."""
+    s = re.sub(r"\s+", " ", sentence).strip()
+    s = re.sub(r"\s*\[[\d,\s-]+\]", "", s)
+    s = re.sub(
+        r"^(?:however|therefore|moreover|furthermore|additionally|in addition|as a result|"
+        r"in other words|it is important to note that|note that|for instance|for example),?\s+",
+        "",
+        s,
+        flags=re.I,
+    )
+    if s and s[0].islower():
+        s = s[0].upper() + s[1:]
+    return s.strip()
+
+
+def _norm_key(sentence: str) -> str:
+    return re.sub(r"\W+", " ", sentence.lower()).strip()
 
 
 def extract_topic_sections(text: str) -> List[Dict[str, str]]:
-    """Split the complete source into heading-based or topic-based sections."""
-    lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines() if line.strip()]
+    """Split the complete source into heading-based or paragraph-based sections."""
+    cleaned = _clean_extracted_text(text)
+    lines = _normalize_note_lines(cleaned)
     parsed: List[Dict[str, str]] = []
-    current_title = "Chapter Overview"
+    current_title = "Core Concepts"
     current_lines: List[str] = []
     for line in lines:
-        if is_heading(line) and current_lines:
-            parsed.append({"title": current_title, "content": " ".join(current_lines)})
-            current_title, current_lines = line, []
+        if is_heading(line):
+            if current_lines:
+                parsed.append({"title": _clean_heading_title(current_title), "content": " ".join(current_lines)})
+                current_lines = []
+            current_title = _clean_heading_title(line)
         else:
             current_lines.append(line)
     if current_lines:
-        parsed.append({"title": current_title, "content": " ".join(current_lines)})
+        parsed.append({"title": _clean_heading_title(current_title), "content": " ".join(current_lines)})
 
-    lower_text = text.lower()
-    for phrase in KNOWN_TOPIC_PHRASES:
-        if phrase not in lower_text:
-            continue
-        matching = [
-            sentence for sentence in split_sentences(text)
-            if phrase in sentence.lower()
-        ]
-        title = phrase.title()
-        if not any(item["title"].lower() == title.lower() for item in parsed):
-            parsed.append({"title": title, "content": " ".join(matching)})
+    # If the entire document collapsed into one large section, chunk by paragraphs/sentences
+    if len(parsed) == 1 and len(parsed[0]["content"].split()) > 160:
+        all_sents = split_sentences(parsed[0]["content"])
+        if len(all_sents) >= 6:
+            chunk_size = max(3, math.ceil(len(all_sents) / 4))
+            chunked: List[Dict[str, str]] = []
+            for idx in range(0, len(all_sents), chunk_size):
+                chunk_sents = all_sents[idx:idx + chunk_size]
+                chunk_text = " ".join(chunk_sents)
+                kw = extract_keywords(chunk_text, 2)
+                chunk_title = " & ".join(w.title() for w in kw) if kw else f"Section {len(chunked) + 1}"
+                chunked.append({"title": chunk_title, "content": chunk_text})
+            return chunked
     return [item for item in parsed if item["content"].strip()]
 
 
@@ -148,94 +442,372 @@ def unique_sentences(sentences: List[str]) -> List[str]:
     result: List[str] = []
     seen = set()
     for sentence in sentences:
-        normalized = re.sub(r"\W+", " ", sentence.lower()).strip()
+        normalized = _norm_key(sentence)
         if normalized and normalized not in seen:
             seen.add(normalized)
             result.append(sentence.strip())
     return result
 
 
-def topic_explanation(title: str, content: str) -> Dict[str, object]:
-    """Organize source sentences into useful explanation categories."""
-    sentences = unique_sentences(split_sentences(content))
-    title_words = [word.lower() for word in re.findall(r"[A-Za-z]+", title)]
-    relevant = [
-        sentence for sentence in sentences
-        if any(word in sentence.lower() for word in title_words)
-    ] or sentences
-    definition = next(
-        (sentence for sentence in relevant if re.search(r"\b(is|are|refers to|means|defined as)\b", sentence, re.I)),
-        relevant[0] if relevant else "",
+def _is_definition_sentence(sentence: str) -> bool:
+    """Identify genuine definition statements without matching generic prose."""
+    if re.match(r"^(?:formula|equation|note|example|http)\b", sentence, re.I):
+        return False
+    if re.match(r"^[A-Za-z0-9][A-Za-z0-9\s\-/()]{1,42}:\s+\S+", sentence):
+        return True
+    return bool(
+        re.match(
+            r"^[A-Za-z0-9][A-Za-z0-9\s\-/()]{1,45}\s+(?:is defined as|refers to|stands for|means)\b",
+            sentence,
+            re.I,
+        )
     )
-    process = [
-        sentence for sentence in relevant
-        if re.search(r"\b(process|step|works|working|trained|algorithm|calculat|predict|learn)\w*", sentence, re.I)
-    ]
-    examples = [
-        sentence for sentence in relevant
-        if re.search(r"\b(example|such as|for instance|e\.g\.|including)\b", sentence, re.I)
-    ]
-    applications = [
-        sentence for sentence in relevant
-        if re.search(r"\b(application|applied|used|use|helps|helps to)\b", sentence, re.I)
-    ]
+
+
+def _format_definition(sentence: str) -> str:
+    """Format a definition as 'Term — explanation' when possible."""
+    s = _condense_sentence(sentence)
+    colon_match = re.match(r"^([A-Za-z0-9][A-Za-z0-9\s\-/()]{1,42}):\s+(.+)$", s)
+    if colon_match:
+        return f"{colon_match.group(1).strip()} — {colon_match.group(2).strip()}"
+    verb_match = re.match(
+        r"^([A-Za-z0-9][A-Za-z0-9\s\-/()]{1,45})\s+(is defined as|refers to|stands for|means)\s+(.+)$",
+        s,
+        re.I,
+    )
+    if verb_match:
+        return f"{verb_match.group(1).strip()} — {verb_match.group(2).lower()} {verb_match.group(3).strip()}"
+    return s
+
+
+def _extract_formulas(text: str) -> List[str]:
+    """Extract genuine mathematical/scientific formulas while ignoring URLs and code."""
+    formulas: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or len(line) > 120:
+            continue
+        if "http://" in line or "https://" in line or "==" in line or "{" in line or ";" in line:
+            continue
+        is_explicit = bool(re.match(r"^(?:formula|equation)\s*:", line, re.I))
+        has_math_eq = bool(
+            re.search(r"\b[A-Za-z][A-Za-z0-9_]{0,12}\s*=\s*[A-Za-z0-9(\[\-]", line)
+            and re.search(r"[+\-*/^×÷∑√]", line)
+        )
+        if is_explicit or has_math_eq:
+            formulas.append(line)
+    return unique_sentences(formulas)[:10]
+
+
+def _extract_comparison_rows(sentences: List[str]) -> List[Dict[str, str]]:
+    """Parse comparison sentences into structured rows when possible."""
+    rows: List[Dict[str, str]] = []
+    for s in sentences:
+        clean = _condense_sentence(s)
+        m = re.match(r"^(.+?)\b(?:whereas|while|unlike|in contrast to)\b(.+)$", clean, re.I)
+        if m and len(m.group(1).split()) >= 2 and len(m.group(2).split()) >= 2:
+            rows.append({
+                "Concept / Side A": m.group(1).strip(" ,.;"),
+                "Contrasted With / Side B": m.group(2).strip(" ,.;"),
+            })
+        else:
+            rows.append({"Concept / Side A": clean, "Contrasted With / Side B": "See source notes"})
+    return rows
+
+
+def _get_gemini_api_key() -> str:
+    """Resolve Gemini API key from environment, .env file, or Streamlit secrets."""
+    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    for env_file in (Path(__file__).resolve().parent / ".env", Path(".env")):
+        if env_file.exists():
+            for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.strip()
+                if stripped.startswith("GEMINI_API_KEY="):
+                    return stripped.split("=", 1)[1].strip().strip("\"'")
+    try:
+        secret_key = st.secrets.get("GEMINI_API_KEY", "")
+        if secret_key:
+            return str(secret_key).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _generate_gemini_summary(text: str, mode: str, api_key: str) -> Dict[str, object] | None:
+    """Generate a high-quality structured study summary via Gemini REST API."""
+    mode_instruction = {
+        "quick": "Create a concise Quick Summary: 2-sentence overview, 2 crisp bullets per topic, max 5 definitions and 5 takeaways.",
+        "detailed": "Create a thorough Detailed Summary: clear 3-sentence overview, well-organized topic explanations, processes, examples, definitions, comparisons, formulas, and takeaways.",
+        "exam": "Create high-yield Exam Notes: focus on testable definitions, differences/comparisons, formulas, processes, and likely exam takeaways.",
+    }.get(mode, "Create a thorough Detailed Summary.")
+
+    prompt = (
+        "You are an expert study assistant. Transform the following study material into clean, "
+        "non-repetitive, easy-to-revise study notes. Rewrite raw sentences into crisp, clear points "
+        "strictly grounded in the provided text without inventing facts, and never repeat the exact "
+        "same point across Introduction, Topics, Definitions, and Key Takeaways.\n\n"
+        f"Mode: {mode_instruction}\n\n"
+        "Return ONLY valid JSON matching this exact schema:\n"
+        "{\n"
+        '  "chapter_introduction": "string",\n'
+        '  "topics": [{\n'
+        '    "title": "string",\n'
+        '    "definition": "string",\n'
+        '    "explanation": ["string"],\n'
+        '    "process": ["string"],\n'
+        '    "examples": ["string"],\n'
+        '    "applications": ["string"]\n'
+        "  }],\n"
+        '  "definitions": ["Term — concise definition"],\n'
+        '  "comparisons": ["Concept A vs Concept B: key difference"],\n'
+        '  "formulas": ["string"],\n'
+        '  "key_takeaways": ["string"]\n'
+        "}\n\n"
+        f"STUDY MATERIAL:\n{text[:28000]}"
+    )
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={api_key}"
+    )
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.2,
+        },
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+        parsed = json.loads(raw_text)
+    except Exception:
+        return None
+
+    topics = []
+    for item in parsed.get("topics", []) or []:
+        topics.append({
+            "title": str(item.get("title", "Topic")),
+            "definition": str(item.get("definition", "")),
+            "explanation": [str(x) for x in item.get("explanation", []) if str(x).strip()],
+            "process": [str(x) for x in item.get("process", []) if str(x).strip()],
+            "examples": [str(x) for x in item.get("examples", []) if str(x).strip()],
+            "applications": [str(x) for x in item.get("applications", []) if str(x).strip()],
+            "important_points": [str(x) for x in item.get("explanation", [])[:3] if str(x).strip()],
+        })
+
+    intro = str(parsed.get("chapter_introduction", "")).strip()
+    takeaways = [str(x) for x in parsed.get("key_takeaways", []) if str(x).strip()]
+    if not intro and not topics:
+        return None
+
+    return {
+        "heading": "AI Notes Summary",
+        "mode": mode,
+        "engine": "gemini",
+        "chapter_introduction": intro,
+        "topics": topics,
+        "definitions": [str(x) for x in parsed.get("definitions", []) if str(x).strip()],
+        "comparisons": [str(x) for x in parsed.get("comparisons", []) if str(x).strip()],
+        "formulas": [str(x) for x in parsed.get("formulas", []) if str(x).strip()],
+        "key_takeaways": takeaways,
+        "source_words": len(text.split()),
+        "source_note": "Generated by Gemini AI directly from your uploaded notes.",
+        "overview": " ".join(takeaways[:4]) or intro,
+        "key_points": takeaways[:5],
+        "explanation": "Synthesized by Gemini AI into non-repetitive, revision-ready notes.",
+    }
+
+
+def topic_explanation(
+    title: str,
+    content: str,
+    keywords: List[str] | None = None,
+    globally_used: set | None = None,
+) -> Dict[str, object]:
+    """Organize source sentences into non-overlapping, concise study note categories."""
+    sentences = unique_sentences(split_sentences(content))
+    if not sentences:
+        return {
+            "title": title,
+            "definition": "",
+            "explanation": [],
+            "process": [],
+            "examples": [],
+            "applications": [],
+            "important_points": [],
+        }
+
+    if globally_used is None:
+        globally_used = set()
+
+    local_used = set(globally_used)
+    definition = ""
+    for s in sentences:
+        norm = _norm_key(s)
+        if norm not in local_used and _is_definition_sentence(s):
+            definition = _format_definition(s)
+            local_used.add(norm)
+            globally_used.add(norm)
+            break
+
+    process: List[str] = []
+    examples: List[str] = []
+    applications: List[str] = []
+    remaining: List[str] = []
+
+    for sentence in sentences:
+        norm = _norm_key(sentence)
+        if norm in local_used:
+            continue
+        condensed = _condense_sentence(sentence)
+        if re.search(r"\b(for example|for instance|such as|e\.g\.|including)\b", sentence, re.I):
+            examples.append(condensed)
+            local_used.add(norm)
+        elif re.search(r"\b(process|step|workflow|works by|working|pipeline|algorithm|calculat|predict|trained|stages?)\b", sentence, re.I):
+            process.append(condensed)
+            local_used.add(norm)
+        elif re.search(r"\b(application|applied in|used for|used in|use case|helps to|benefits?)\b", sentence, re.I):
+            applications.append(condensed)
+            local_used.add(norm)
+        else:
+            remaining.append(sentence)
+
+    if keywords:
+        ranked_remaining = [item[3] for item in _score_sentences(remaining, keywords)]
+        chosen_set = set(ranked_remaining[:5] or remaining[:5])
+        ordered_explanation = [_condense_sentence(s) for s in remaining if s in chosen_set][:5]
+        for s in remaining:
+            if s in chosen_set:
+                globally_used.add(_norm_key(s))
+    else:
+        ordered_explanation = [_condense_sentence(s) for s in remaining[:5]]
+        for s in remaining[:5]:
+            globally_used.add(_norm_key(s))
+
+    for s_list in (process[:3], examples[:3], applications[:3]):
+        for s in s_list:
+            globally_used.add(_norm_key(s))
+
+    important_points = unique_sentences(
+        ([definition] if definition else []) + ordered_explanation + process[:2] + examples[:1]
+    )[:5]
+
     return {
         "title": title,
         "definition": definition,
-        "explanation": unique_sentences(relevant),
-        "process": unique_sentences(process),
-        "examples": unique_sentences(examples),
-        "applications": unique_sentences(applications),
-        "important_points": unique_sentences(relevant[:5]),
+        "explanation": ordered_explanation,
+        "process": unique_sentences(process)[:3],
+        "examples": unique_sentences(examples)[:3],
+        "applications": unique_sentences(applications)[:3],
+        "important_points": important_points,
     }
 
 
 def build_summary_sections(text: str, mode: str = "detailed") -> Dict[str, object]:
-    """Build a complete, source-grounded summary without an external AI API."""
-    sentences = split_sentences(text)
+    """Build a concise, non-repetitive summary using Gemini AI when configured or smart local fallback."""
+    cleaned_text = _clean_extracted_text(text)
+    sentences = unique_sentences(split_sentences(cleaned_text))
     if not sentences:
         raise ValueError("The study material does not contain enough readable sentences.")
-    sections = extract_topic_sections(text)
-    topics = [topic_explanation(item["title"], item["content"]) for item in sections]
-    definitions = [
-        sentence for sentence in sentences
-        if re.search(r"\b(is|are|refers to|means|defined as)\b", sentence, re.I)
+
+    api_key = _get_gemini_api_key()
+    if api_key:
+        ai_result = _generate_gemini_summary(cleaned_text, mode, api_key)
+        if ai_result is not None:
+            return ai_result
+
+    keywords = extract_keywords(cleaned_text, 15)
+    ranked = _score_sentences(sentences, keywords)
+
+    # 1. Introduction: top 2-3 high-signal overview sentences, reserved so they don't repeat later
+    intro_count = 2 if mode == "quick" else 3
+    intro_indices = sorted(item[2] for item in ranked[:intro_count])
+    intro_sentences = [_condense_sentence(sentences[idx]) for idx in intro_indices] or [
+        _condense_sentence(s) for s in sentences[:min(3, len(sentences))]
     ]
-    comparisons = [
-        sentence for sentence in sentences
-        if re.search(r"\b(whereas|compared with|compared to|versus|vs\.?|difference|unlike)\b", sentence, re.I)
+    globally_used = {_norm_key(sentences[idx]) for idx in intro_indices} if intro_indices else {
+        _norm_key(s) for s in sentences[:min(3, len(sentences))]
+    }
+
+    # 2. Definitions & Comparisons (extracted cleanly and reserved from takeaways)
+    raw_definitions = [s for s in sentences if _is_definition_sentence(s) and _norm_key(s) not in globally_used]
+    definitions = unique_sentences([_format_definition(s) for s in raw_definitions])[:10]
+    for s in raw_definitions[:10]:
+        globally_used.add(_norm_key(s))
+
+    raw_comparisons = [
+        s for s in sentences
+        if re.search(r"\b(whereas|compared with|compared to|versus|vs\.?|difference between|unlike|in contrast)\b", s, re.I)
     ]
-    formulas = [
-        sentence for sentence in text.splitlines()
-        if re.search(r"(=|formula|equation|calculate|coefficient|x\s*[\+\-*/])", sentence, re.I)
+    comparisons = unique_sentences([_condense_sentence(s) for s in raw_comparisons])[:8]
+    for s in raw_comparisons[:8]:
+        globally_used.add(_norm_key(s))
+
+    formulas = _extract_formulas(cleaned_text)
+
+    # 3. Topic-wise sections (excluding already-used intro/definition/comparison sentences)
+    sections = extract_topic_sections(cleaned_text)
+    topics = [topic_explanation(item["title"], item["content"], keywords, globally_used) for item in sections]
+
+    # 4. Key Takeaways: distinct high-scoring points not already shown in intro or definitions
+    takeaway_candidates = [
+        _condense_sentence(item[3]) for item in ranked
+        if _norm_key(item[3]) not in globally_used
     ]
-    key_takeaways = unique_sentences(
-        [topic["important_points"][0] for topic in topics if topic["important_points"]]
-    )
+    if not takeaway_candidates:
+        takeaway_candidates = [topic["important_points"][0] for topic in topics if topic["important_points"]]
+    key_takeaways = unique_sentences(takeaway_candidates)[:6]
+
     if mode == "quick":
         topics = [
-            {**topic, "explanation": topic["important_points"][:2]}
+            {
+                **topic,
+                "explanation": topic["explanation"][:2],
+                "process": topic["process"][:1],
+                "examples": topic["examples"][:1],
+                "applications": [],
+            }
             for topic in topics
         ]
-        key_takeaways = key_takeaways[:8]
+        definitions = definitions[:5]
+        key_takeaways = key_takeaways[:4]
+    elif mode == "exam":
+        topics = [
+            {
+                **topic,
+                "explanation": topic["explanation"][:3],
+                "process": topic["process"][:2],
+                "examples": topic["examples"][:2],
+                "applications": topic["applications"][:2],
+            }
+            for topic in topics
+        ]
+        definitions = definitions[:10]
+        key_takeaways = key_takeaways[:6]
+
     return {
         "heading": "AI Notes Summary",
         "mode": mode,
-        "chapter_introduction": " ".join(sentences[:min(4, len(sentences))]),
+        "engine": "local",
+        "chapter_introduction": " ".join(intro_sentences),
         "topics": topics,
-        "definitions": unique_sentences(definitions),
-        "comparisons": unique_sentences(comparisons),
-        "formulas": unique_sentences(formulas),
+        "definitions": definitions,
+        "comparisons": comparisons,
+        "formulas": formulas,
         "key_takeaways": key_takeaways,
-        "source_words": len(text.split()),
+        "source_words": len(cleaned_text.split()),
         "source_note": (
-            "This summary is generated locally from the complete extracted document. "
-            "No paid AI API is configured, so explanations only reorganize statements "
-            "present in the source and never invent missing information."
+            "Generated with Local Smart Mode (deduplicated & condensed from your notes). "
+            "Add GEMINI_API_KEY in .env or environment variables for full AI rewriting."
         ),
-        "overview": " ".join(key_takeaways[:5]) or "The uploaded material was read, but it contains no summary-ready sentences.",
+        "overview": " ".join(key_takeaways[:4]) or " ".join(intro_sentences),
         "key_points": key_takeaways[:5],
-        "explanation": "Each topic below is grounded in matching sentences from the uploaded material.",
+        "explanation": "Organized into distinct, non-repeating sections for faster revision.",
     }
 
 
@@ -268,31 +840,42 @@ def format_summary_text(summary: Dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _clean_xml_text(value: object) -> str:
+    """Strip XML-illegal control characters before passing text to ReportLab."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(value))
+
+
 def create_summary_pdf(summary: Dict[str, object]) -> bytes:
     """Create a local PDF download from the structured summary."""
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+
     buffer = BytesIO()
     document = SimpleDocTemplate(buffer, pagesize=letter, rightMargin=.6 * inch, leftMargin=.6 * inch)
     styles = getSampleStyleSheet()
     story = [Paragraph("AI Notes Summary", styles["Title"])]
     story.append(Spacer(1, 10))
     story.append(Paragraph("<b>A. Chapter Introduction</b>", styles["Heading2"]))
-    story.append(Paragraph(escape(str(summary["chapter_introduction"])), styles["BodyText"]))
+    story.append(Paragraph(escape(_clean_xml_text(summary["chapter_introduction"])), styles["BodyText"]))
     for topic in summary["topics"]:
         story.append(Spacer(1, 8))
-        story.append(Paragraph(f"<b>{escape(str(topic['title']))}</b>", styles["Heading3"]))
+        story.append(Paragraph(f"<b>{escape(_clean_xml_text(topic['title']))}</b>", styles["Heading3"]))
         for sentence in topic["explanation"]:
-            story.append(Paragraph(f"• {escape(str(sentence))}", styles["BodyText"]))
+            story.append(Paragraph(f"• {escape(_clean_xml_text(sentence))}", styles["BodyText"]))
     if summary["definitions"]:
         story.append(Paragraph("<b>C. Important Definitions</b>", styles["Heading2"]))
         for item in summary["definitions"]:
-            story.append(Paragraph(f"• {escape(str(item))}", styles["BodyText"]))
+            story.append(Paragraph(f"• {escape(_clean_xml_text(item))}", styles["BodyText"]))
     if summary["formulas"]:
         story.append(Paragraph("<b>E. Formulas and Examples</b>", styles["Heading2"]))
         for item in summary["formulas"]:
-            story.append(Paragraph(f"• {escape(str(item))}", styles["BodyText"]))
-    story.append(Paragraph("<b>F. Key Takeaways</b>", styles["Heading2"]))
-    for item in summary["key_takeaways"]:
-        story.append(Paragraph(f"• {escape(str(item))}", styles["BodyText"]))
+            story.append(Paragraph(f"• {escape(_clean_xml_text(item))}", styles["BodyText"]))
+    if summary["key_takeaways"]:
+        story.append(Paragraph("<b>F. Key Takeaways</b>", styles["Heading2"]))
+        for item in summary["key_takeaways"]:
+            story.append(Paragraph(f"• {escape(_clean_xml_text(item))}", styles["BodyText"]))
     document.build(story)
     return buffer.getvalue()
 
@@ -307,15 +890,82 @@ def _distractors(answer: str, keywords: List[str], sentence: str) -> List[str]:
     return candidates
 
 
+SAMPLE_STUDY_NOTES = """Machine Learning Fundamentals
+
+Supervised Learning
+Supervised learning is defined as a machine learning paradigm where models learn from labeled training data.
+In this approach, the algorithm maps input features to known target outputs by minimizing prediction error.
+For example, email spam detection and house price prediction are common supervised learning applications.
+Linear Regression predicts continuous numerical values using a weighted sum of input features.
+Formula: y = m*x + b
+
+Unsupervised Learning
+Unsupervised learning refers to discovering hidden patterns and structure in unlabeled data without predefined outputs.
+Supervised learning requires labeled datasets, whereas unsupervised learning groups data based on similarity alone.
+Clustering algorithms such as K-Means partition data points into distinct groups for customer segmentation.
+
+Model Evaluation and Generalization
+Overfitting occurs when a model memorizes training noise and performs poorly on unseen test data.
+Underfitting refers to a model that is too simple to capture the underlying trend in the data.
+Cross-validation splits the dataset into multiple folds to estimate how well a model generalizes.
+"""
+
+
+def _generate_gemini_quiz(text: str, question_count: int, api_key: str) -> List[Dict[str, object]] | None:
+    """Generate conceptual MCQs via Gemini REST API when a key is configured."""
+    prompt = (
+        f"Create {question_count} clear, conceptual multiple-choice questions strictly from the study material below. "
+        "Each question must have exactly 4 distinct options and 1 correct answer that matches one of the options verbatim.\n"
+        'Return ONLY valid JSON: {"questions": [{"question": "...", "options": ["A", "B", "C", "D"], "answer": "A"}]}\n\n'
+        f"STUDY MATERIAL:\n{text[:20000]}"
+    )
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={api_key}"
+    )
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3},
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        parsed = json.loads(data["candidates"][0]["content"]["parts"][0]["text"])
+        valid = []
+        for item in parsed.get("questions", []):
+            q = str(item.get("question", "")).strip()
+            opts = [str(o).strip() for o in item.get("options", []) if str(o).strip()]
+            ans = str(item.get("answer", "")).strip()
+            if q and len(opts) == 4 and ans in opts:
+                valid.append({"question": q, "options": opts, "answer": ans})
+        return valid[:question_count] if valid else None
+    except Exception:
+        return None
+
+
 def generate_quiz(text: str, question_count: int = 5) -> List[Dict[str, object]]:
-    sentences = split_sentences(text)
-    keywords = extract_keywords(text, 20)
+    cleaned = _clean_extracted_text(text)
+    api_key = _get_gemini_api_key()
+    if api_key:
+        ai_quiz = _generate_gemini_quiz(cleaned, question_count, api_key)
+        if ai_quiz:
+            return ai_quiz
+
+    all_sentences = split_sentences(cleaned)
+    sentences = [sentence for sentence in all_sentences if len(sentence.split()) >= 6] or all_sentences
+    keywords = extract_keywords(cleaned, 20)
     if not sentences or not keywords:
         return []
 
+    ranked = _score_sentences(sentences, keywords)
+    candidate_sentences = [item[3] for item in ranked] if ranked else sentences
+
     questions = []
-    for index in range(question_count):
-        sentence = sentences[index % len(sentences)]
+    seen_questions = set()
+    for index, sentence in enumerate(candidate_sentences):
+        if len(questions) >= question_count:
+            break
         sentence_words = re.findall(r"[A-Za-z][A-Za-z'-]{3,}", sentence)
         answer = next(
             (word for word in sentence_words if word.lower() in keywords),
@@ -325,16 +975,24 @@ def generate_quiz(text: str, question_count: int = 5) -> List[Dict[str, object]]
         pattern = re.compile(rf"\b{re.escape(answer)}\b", re.IGNORECASE)
         question_text = pattern.sub("_____ ", sentence, count=1).strip()
         if question_text == sentence:
-            question_text = f"Which term is most closely connected to this note: “{sentence}”?"
+            full_question = f"Which term from your notes best fits: “{sentence}”?"
+        else:
+            full_question = f"According to your notes, {question_text}"
+        if full_question in seen_questions:
+            continue
+        seen_questions.add(full_question)
         options = [answer]
+        seen_options = {answer.lower()}
         for candidate in _distractors(answer, keywords, sentence):
-            if candidate not in options:
+            if candidate.lower() not in seen_options:
                 options.append(candidate)
+                seen_options.add(candidate.lower())
             if len(options) == 4:
                 break
+        random.Random(f"{index}:{answer}:{sentence}").shuffle(options)
         questions.append(
             {
-                "question": f"According to the uploaded notes, {question_text}",
+                "question": full_question,
                 "options": options,
                 "answer": answer,
             }
@@ -370,13 +1028,17 @@ def configure_page() -> None:
         [data-testid="stHeader"] {
             background: #F5F7FB !important;
         }
+        [data-testid="stAppDeployButton"],
+        .stAppDeployButton,
+        .stDeployButton {
+            display: none !important;
+        }
         [data-testid="stSidebar"],
         [data-testid="stSidebar"] > div:first-child,
         [data-testid="stSidebarContent"] {
             background: #172554 !important;
         }
         [data-testid="stSidebar"] {
-            transition: transform .28s ease, width .28s ease !important;
         }
         [data-testid="stSidebarCollapseButton"] button,
         [data-testid="stExpandSidebarButton"] {
@@ -386,12 +1048,10 @@ def configure_page() -> None:
             background: #18A999 !important;
             border: 1px solid rgba(255,255,255,.35) !important;
             color: #FFFFFF !important;
-            transition: transform .2s ease, background .2s ease !important;
         }
         [data-testid="stSidebarCollapseButton"] button:hover,
         [data-testid="stExpandSidebarButton"]:hover {
             background: #128276 !important;
-            transform: scale(1.05);
         }
         [data-testid="stSidebarCollapseButton"] button svg,
         [data-testid="stExpandSidebarButton"] svg {
@@ -632,8 +1292,6 @@ def configure_page() -> None:
         }
         .topic-card p { color: #64748B !important; font-size: .8rem; }
         .topic-number { color: #F59E0B; font-weight: 800; font-size: .75rem; }
-        .page-content { animation: fade-in .25s ease-in; }
-        @keyframes fade-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
         </style>
         """,
         unsafe_allow_html=True,
@@ -666,13 +1324,18 @@ def process_notes(text: str, source_name: str = "Pasted notes") -> None:
     st.session_state["summary_mode"] = "detailed"
     st.session_state["summary_sections"] = build_summary_sections(text, "detailed")
     st.session_state["summary"] = st.session_state["summary_sections"]["overview"]
+    st.session_state["summary_pdf_cache"] = {}
     st.session_state["topics"] = extract_topics(text)
     st.session_state["keywords"] = extract_keywords(text)
     st.session_state["quiz"] = generate_quiz(text)
     st.session_state["quiz_submitted"] = False
+    st.session_state["score"] = None
+    for key in list(st.session_state.keys()):
+        if key.startswith("answer_"):
+            del st.session_state[key]
 
 
-def chart_layout(fig: go.Figure) -> go.Figure:
+def chart_layout(fig):
     fig.update_layout(
         template="plotly_white",
         paper_bgcolor="#FFFFFF",
@@ -713,7 +1376,7 @@ def chart_layout(fig: go.Figure) -> go.Figure:
 
 def render_empty_chart(message: str) -> None:
     st.markdown(
-        f'<div class="empty-chart">📊<br><strong>{message}</strong><br>'
+        f'<div class="empty-chart">📊<br><strong>{escape(message)}</strong><br>'
         "Complete an activity to see live analytics here.</div>",
         unsafe_allow_html=True,
     )
@@ -722,8 +1385,8 @@ def render_empty_chart(message: str) -> None:
 def render_metric_card(icon: str, label: str, value: str, detail: str) -> None:
     st.markdown(
         f'<div class="metric-card"><div class="metric-icon">{icon}</div>'
-        f'<div><div class="metric-label">{label}</div>'
-        f'<div class="metric-value">{value}</div><div class="metric-detail">{detail}</div>'
+        f'<div><div class="metric-label">{escape(label)}</div>'
+        f'<div class="metric-value">{escape(value)}</div><div class="metric-detail">{escape(detail)}</div>'
         "</div></div>",
         unsafe_allow_html=True,
     )
@@ -755,6 +1418,8 @@ def render_dashboard() -> None:
     with left:
         st.markdown('<div class="section-title">Learning activity</div>', unsafe_allow_html=True)
         if documents or attempts:
+            import plotly.express as px
+
             activity = px.bar(
                 x=["Documents", "Quiz attempts"],
                 y=[len(documents), len(attempts)],
@@ -769,6 +1434,8 @@ def render_dashboard() -> None:
     with right:
         st.markdown('<div class="section-title">Quiz performance</div>', unsafe_allow_html=True)
         if attempts:
+            import plotly.express as px
+
             performance = px.bar(
                 x=list(range(1, len(attempts) + 1)),
                 y=[item["score"] / item["total"] for item in attempts],
@@ -783,19 +1450,56 @@ def render_dashboard() -> None:
 
     st.markdown('<div class="section-title">Quick access</div>', unsafe_allow_html=True)
     features = [
-        ("📤", "Upload material", "Add your next study source."),
-        ("📝", "Read your summary", "Review the high-value points."),
-        ("🎯", "Explore topics", "See keywords and connections."),
-        ("🧠", "Take a quiz", "Practice and track your score."),
+        ("📤", "Upload material", "Add your next study source.", render_upload_page, "Upload Study Material", "upload", "Open Upload →"),
+        ("📝", "Read your summary", "Review the high-value points.", render_summary_page, "AI Notes Summary", "summary", "Open Summary →"),
+        ("🎯", "Explore topics", "See keywords and connections.", render_topics_page, "Important Topics", "topics", "Open Topics →"),
+        ("🧠", "Take a quiz", "Practice and track your score.", render_quiz_page, "Quiz Generator", "quiz", "Open Quiz →"),
     ]
     columns = st.columns(4)
-    for column, (icon, title, description) in zip(columns, features):
+    for column, (icon, title, description, target_fn, page_title, url_path, btn_label) in zip(columns, features):
         with column:
             st.markdown(
                 f'<div class="card quick-card"><div class="quick-icon">{icon}</div>'
                 f"<h3>{title}</h3><p>{description}</p></div>",
                 unsafe_allow_html=True,
             )
+            st.page_link(
+                st.Page(target_fn, title=page_title, icon=icon, url_path=url_path),
+                label=btn_label,
+                use_container_width=True,
+            )
+
+
+def _render_topic_expanders(topics: List[Dict[str, object]], expanded: bool = True) -> None:
+    """Render topic-wise breakdown expanders without duplicating markup."""
+    for topic in topics:
+        has_content = any((
+            topic["definition"],
+            topic["explanation"],
+            topic["process"],
+            topic["examples"],
+            topic["applications"],
+        ))
+        if not has_content:
+            continue
+        with st.expander(f"📘 {topic['title']}", expanded=expanded):
+            parts: List[str] = []
+            if topic["definition"]:
+                parts.extend(["**Definition**", str(topic["definition"])])
+            if topic["explanation"]:
+                if parts:
+                    parts.append("")
+                parts.extend(["**Key points**", *(f"- {sentence}" for sentence in topic["explanation"])])
+            for label, key in (
+                ("Working or process", "process"),
+                ("Examples", "examples"),
+                ("Applications", "applications"),
+            ):
+                if topic[key]:
+                    if parts:
+                        parts.append("")
+                    parts.extend([f"**{label}**", *(f"- {sentence}" for sentence in topic[key])])
+            st.markdown("\n".join(parts))
 
 
 def render_upload_page() -> None:
@@ -807,18 +1511,33 @@ def render_upload_page() -> None:
         unsafe_allow_html=True,
     )
     uploaded_file = st.file_uploader(
-        "Upload TXT, PDF, or DOCX",
-        type=["txt", "pdf", "docx"],
-        help="Supported formats: TXT, PDF, and DOCX.",
+        "Upload TXT, PDF, DOCX, DOC, or MD",
+        type=["txt", "pdf", "docx", "doc", "md"],
+        help="Supported formats: TXT, MD, PDF, DOCX, and DOC.",
         key="study_file",
     )
+    if uploaded_file is not None:
+        st.markdown(
+            f'<div class="file-info"><strong>📎 {escape(uploaded_file.name)}</strong>'
+            f"<span>{uploaded_file.size / 1024:.1f} KB · {escape(uploaded_file.type or 'study file')}</span></div>",
+            unsafe_allow_html=True,
+        )
     pasted_notes = st.text_area(
         "Or paste your notes",
         height=180,
         placeholder="Paste your study material here...",
         key="pasted_notes",
     )
-    if st.button("✨ Generate study guide", type="primary", use_container_width=True):
+    col_gen, col_sample = st.columns([2, 1])
+    with col_gen:
+        generate_clicked = st.button("✨ Generate study guide", type="primary", use_container_width=True)
+    with col_sample:
+        sample_clicked = st.button("📚 Load Sample Notes", use_container_width=True)
+    if sample_clicked:
+        with st.spinner("Loading sample Machine Learning notes..."):
+            process_notes(SAMPLE_STUDY_NOTES, "Sample_ML_Study_Notes.txt")
+        st.success("Sample study notes loaded! Explore Summary, Topics, Flashcards, or Quiz.")
+    if generate_clicked:
         text = pasted_notes.strip()
         if uploaded_file is not None:
             try:
@@ -827,24 +1546,75 @@ def render_upload_page() -> None:
                 st.error(f"Could not read this file: {error}")
                 return
         if not text:
-            st.error("Please upload a readable file or paste some notes first.")
+            st.error("No readable text was found in this file. If it is a scanned/image-only PDF, paste the text directly.")
             return
         source_name = uploaded_file.name if uploaded_file is not None else "Pasted notes"
         with st.spinner("Building your study guide..."):
             progress = st.progress(0, text="Reading study material")
             progress.progress(45, text="Extracting key ideas")
-            process_notes(text, source_name)
+            try:
+                process_notes(text, source_name)
+            except ValueError as error:
+                progress.empty()
+                st.error(str(error))
+                return
             progress.progress(100, text="Study guide ready")
-        st.success("Study guide generated. Explore the pages in the sidebar.")
-    if st.session_state["notes"]:
-        st.caption(f"Loaded material: {len(st.session_state['notes'])} characters")
-        if uploaded_file is not None:
+        st.success("Study guide generated! Your study guide is shown below.")
+
+    if st.session_state["notes"] and st.session_state.get("summary_sections"):
+        sections = st.session_state["summary_sections"]
+        topics = st.session_state.get("topics", [])
+        keywords = st.session_state.get("keywords", [])
+
+        st.caption(
+            f"Loaded material: {len(st.session_state['notes']):,} characters · "
+            f"{sections.get('source_words', 0):,} words"
+        )
+        nav_cols = st.columns(3)
+        with nav_cols[0]:
+            st.page_link(st.Page(render_summary_page, title="AI Notes Summary", icon="📝", url_path="summary"), label="📝 Full Summary Page", use_container_width=True)
+        with nav_cols[1]:
+            st.page_link(st.Page(render_topics_page, title="Important Topics", icon="🎯", url_path="topics"), label="🎯 Topics & Mind Map", use_container_width=True)
+        with nav_cols[2]:
+            st.page_link(st.Page(render_quiz_page, title="Quiz Generator", icon="🧠", url_path="quiz"), label="🧠 Take Practice Quiz", use_container_width=True)
+
+        st.markdown(
+            f'<div class="summary-card"><div class="eyebrow">YOUR STUDY GUIDE</div>'
+            f"<h3>📘 Chapter Overview</h3>"
+            f"<p>{escape(str(sections['chapter_introduction']))}</p></div>",
+            unsafe_allow_html=True,
+        )
+        if topics or keywords:
+            pills_html = "".join(
+                f'<span class="pill">{escape(str(item))}</span>'
+                for item in (topics or keywords)
+            )
             st.markdown(
-                f'<div class="file-info"><strong>📎 {uploaded_file.name}</strong>'
-                f"<span>{uploaded_file.size / 1024:.1f} KB · {uploaded_file.type or 'study file'}</span></div>",
+                f'<div class="section-title">🎯 Key Topics</div>{pills_html}',
                 unsafe_allow_html=True,
             )
-        with st.expander("Preview current notes"):
+        if sections.get("topics"):
+            st.markdown('<div class="section-title">📝 Topic-wise Study Guide</div>', unsafe_allow_html=True)
+            _render_topic_expanders(sections["topics"], expanded=True)
+        if sections.get("definitions"):
+            st.markdown('<div class="section-title">📌 Important Definitions</div>', unsafe_allow_html=True)
+            st.markdown(
+                "".join(
+                    f'<div class="highlight-sentence">📌 {escape(str(item))}</div>'
+                    for item in sections["definitions"][:8]
+                ),
+                unsafe_allow_html=True,
+            )
+        if sections.get("key_takeaways"):
+            st.markdown('<div class="section-title">✅ Key Takeaways</div>', unsafe_allow_html=True)
+            st.markdown(
+                "".join(
+                    f'<div class="highlight-sentence">✅ {escape(str(item))}</div>'
+                    for item in sections["key_takeaways"]
+                ),
+                unsafe_allow_html=True,
+            )
+        with st.expander("Preview raw extracted notes"):
             preview = st.session_state["notes"]
             st.text(preview[:3000] + ("..." if len(preview) > 3000 else ""))
 
@@ -885,10 +1655,12 @@ def render_summary_page() -> None:
     summary_text = format_summary_text(sections)
     notes_words = len(st.session_state["notes"].split())
     summary_words = len(summary_text.split())
+    engine_badge = "✨ Gemini AI" if sections.get("engine") == "gemini" else "⚡ Local Smart Mode"
     st.markdown(
-        f'<div class="summary-card"><div class="eyebrow">AI-GENERATED REVISION GUIDE</div>'
-        f"<h3>{sections['heading']} · {selected_label}</h3><p>{sections['chapter_introduction']}</p>"
-        f"<p><strong>How to use it:</strong> {sections['explanation']}</p></div>",
+        f'<div class="summary-card"><div class="eyebrow">AI-GENERATED REVISION GUIDE · {escape(engine_badge)}</div>'
+        f"<h3>{escape(str(sections['heading']))} · {escape(selected_label)}</h3>"
+        f"<p>{escape(str(sections['chapter_introduction']))}</p>"
+        f"<p><strong>Note:</strong> {escape(str(sections.get('source_note', sections['explanation'])))}</p></div>",
         unsafe_allow_html=True,
     )
     copy_col, download_col = st.columns(2)
@@ -904,9 +1676,13 @@ def render_summary_page() -> None:
             mime="text/plain",
             use_container_width=True,
         )
+        pdf_cache = st.session_state.setdefault("summary_pdf_cache", {})
+        cache_key = (selected_mode, sections.get("engine", "local"), len(st.session_state["notes"]))
+        if cache_key not in pdf_cache:
+            pdf_cache[cache_key] = create_summary_pdf(sections)
         st.download_button(
             "📄 Download Summary PDF",
-            create_summary_pdf(sections),
+            pdf_cache[cache_key],
             file_name="study_summary.pdf",
             mime="application/pdf",
             use_container_width=True,
@@ -922,43 +1698,39 @@ def render_summary_page() -> None:
     st.markdown('<div class="section-title">A. Chapter Introduction</div>', unsafe_allow_html=True)
     st.write(sections["chapter_introduction"])
     st.markdown('<div class="section-title">B. Topic-wise Detailed Explanation</div>', unsafe_allow_html=True)
-    for topic in sections["topics"]:
-        with st.expander(f"📘 {topic['title']}", expanded=selected_mode != "quick"):
-            st.markdown("**Definition**")
-            st.write(topic["definition"] or "No explicit definition was stated in the source.")
-            st.markdown("**Detailed explanation**")
-            for sentence in topic["explanation"]:
-                st.write(f"- {sentence}")
-            for label, key in (
-                ("Working or process", "process"),
-                ("Examples", "examples"),
-                ("Applications", "applications"),
-                ("Important points", "important_points"),
-            ):
-                if topic[key]:
-                    st.markdown(f"**{label}**")
-                    for sentence in topic[key]:
-                        st.write(f"- {sentence}")
+    _render_topic_expanders(sections["topics"], expanded=selected_mode != "quick")
     st.markdown('<div class="section-title">C. Important Definitions</div>', unsafe_allow_html=True)
     if sections["definitions"]:
         for definition in sections["definitions"]:
-            st.markdown(f'<div class="highlight-sentence">📌 {definition}</div>', unsafe_allow_html=True)
+            text_def = str(definition)
+            if " — " in text_def:
+                term, desc = text_def.split(" — ", 1)
+                st.markdown(f"- **{term}** — {desc}")
+            else:
+                st.markdown(f"- {text_def}")
     else:
         st.info("No explicit definition statements were found in the source.")
     st.markdown('<div class="section-title">D. Comparison Tables</div>', unsafe_allow_html=True)
     if sections["comparisons"]:
-        st.table({"Source comparison": sections["comparisons"]})
+        st.table(_extract_comparison_rows([str(item) for item in sections["comparisons"]]))
     else:
         st.info("No explicit comparison statements were found in the source.")
     st.markdown('<div class="section-title">E. Formulas and Examples</div>', unsafe_allow_html=True)
     if sections["formulas"]:
-        for formula in sections["formulas"]:
-            st.code(formula)
+        st.code("\n".join(sections["formulas"]))
     else:
         st.info("No formulas or calculation statements were found in the source.")
     st.markdown('<div class="section-title">F. Key Takeaways</div>', unsafe_allow_html=True)
-    for takeaway in sections["key_takeaways"]:
-        st.markdown(f'<div class="highlight-sentence">✅ {takeaway}</div>', unsafe_allow_html=True)
+    if sections["key_takeaways"]:
+        st.markdown(
+            "".join(
+                f'<div class="highlight-sentence">✅ {escape(str(takeaway))}</div>'
+                for takeaway in sections["key_takeaways"]
+            ),
+            unsafe_allow_html=True,
+        )
+    import plotly.express as px
+
     summary_chart = px.bar(
         x=["Original notes", "Summary"],
         y=[notes_words, summary_words],
@@ -976,33 +1748,44 @@ def render_topics_page() -> None:
         st.info("Upload or paste study material first.")
         return
     st.markdown('<div class="section-title">Topics from your material</div>', unsafe_allow_html=True)
-    topic_columns = st.columns(max(1, min(3, len(st.session_state["topics"]))))
-    for index, topic in enumerate(st.session_state["topics"]):
-        with topic_columns[index % len(topic_columns)]:
-            st.markdown(
-                f'<div class="topic-card"><div class="topic-number">0{index + 1}</div>'
-                f"<strong>{topic}</strong><p>Key idea detected in your notes</p></div>",
-                unsafe_allow_html=True,
-            )
+    if st.session_state["topics"]:
+        topic_columns = st.columns(max(1, min(3, len(st.session_state["topics"]))))
+        for index, topic in enumerate(st.session_state["topics"]):
+            with topic_columns[index % len(topic_columns)]:
+                st.markdown(
+                    f'<div class="topic-card"><div class="topic-number">{index + 1:02d}</div>'
+                    f"<strong>{escape(str(topic))}</strong><p>Key idea detected in your notes</p></div>",
+                    unsafe_allow_html=True,
+                )
+    else:
+        st.info("No distinct topics were detected. Try adding longer sentences.")
     st.markdown('<div class="section-title">Keyword frequency</div>', unsafe_allow_html=True)
     if st.session_state["keywords"]:
+        import plotly.express as px
+
         counts = Counter(
             word for word in re.findall(r"[A-Za-z][A-Za-z'-]{3,}", st.session_state["notes"].lower())
             if word in st.session_state["keywords"]
         )
+        ordered_counts = counts.most_common()
         keyword_chart = px.bar(
-            x=list(counts.values()),
-            y=list(counts.keys()),
+            x=[count for _, count in ordered_counts],
+            y=[word for word, _ in ordered_counts],
             orientation="h",
             labels={"x": "Frequency", "y": ""},
-            color=list(counts.values()),
+            color=[count for _, count in ordered_counts],
             color_continuous_scale=["#B8C2FF", "#18A999"],
         )
-        keyword_chart.update_layout(title="Most frequent keywords")
-        keyword_chart.update_layout(coloraxis_showscale=False)
+        keyword_chart.update_layout(
+            title="Most frequent keywords",
+            coloraxis_showscale=False,
+            yaxis={"categoryorder": "total ascending"},
+        )
         st.plotly_chart(chart_layout(keyword_chart), use_container_width=True, config={"displayModeBar": False})
     st.markdown('<div class="section-title">Knowledge map</div>', unsafe_allow_html=True)
     if st.session_state["keywords"]:
+        import plotly.graph_objects as go
+
         nodes = st.session_state["keywords"][:8]
         angles = [index * 2 * 3.14159 / len(nodes) for index in range(len(nodes))]
         mind_map = go.Figure()
@@ -1033,11 +1816,15 @@ def render_quiz_page() -> None:
     if not quiz:
         st.info("Upload or paste study material first to generate your quiz.")
         return
-    st.progress(
-        (sum(1 for index in range(len(quiz)) if f"answer_{index}" in st.session_state) / len(quiz)),
-        text="Quiz progress",
+    answered_count = sum(
+        1 for index in range(len(quiz))
+        if st.session_state.get(f"answer_{index}") is not None
     )
-    st.write("Answer all five questions, then submit to see your score and correct answers.")
+    st.progress(answered_count / len(quiz), text=f"Quiz progress ({answered_count}/{len(quiz)} answered)")
+    st.write(
+        f"Answer all {len(quiz)} question{'s' if len(quiz) != 1 else ''}, "
+        "then submit to see your score and correct answers."
+    )
     answers = {}
     with st.form("quiz_form"):
         for index, item in enumerate(quiz):
@@ -1045,16 +1832,22 @@ def render_quiz_page() -> None:
             answers[index] = st.radio(
                 "Choose one answer:",
                 item["options"],
+                index=None,
                 key=f"answer_{index}",
                 label_visibility="collapsed",
             )
         submitted = st.form_submit_button("✅ Submit quiz", use_container_width=True)
     if submitted:
-        score = sum(answers[index] == item["answer"] for index, item in enumerate(quiz))
-        st.session_state["score"] = score
-        st.session_state["quiz_submitted"] = True
-        st.session_state["attempts"].append({"score": score, "total": len(quiz)})
+        if any(answers[index] is None for index in range(len(quiz))):
+            st.warning("Please select an answer for every question before submitting.")
+        else:
+            score = sum(answers[index] == item["answer"] for index, item in enumerate(quiz))
+            st.session_state["score"] = score
+            st.session_state["quiz_submitted"] = True
+            st.session_state["attempts"].append({"score": score, "total": len(quiz)})
     if st.session_state["quiz_submitted"]:
+        import plotly.graph_objects as go
+
         score = st.session_state["score"]
         st.success(f"You scored {score} out of {len(quiz)} ({score / len(quiz):.0%}).")
         donut = go.Figure(data=[go.Pie(
@@ -1066,10 +1859,14 @@ def render_quiz_page() -> None:
         donut.update_layout(showlegend=True, height=280, title="Quiz answer breakdown")
         st.plotly_chart(chart_layout(donut), use_container_width=True, config={"displayModeBar": False})
         st.subheader("Answer Review")
+        review_lines = []
         for index, item in enumerate(quiz):
             selected = st.session_state.get(f"answer_{index}", "No answer")
             icon = "✅" if selected == item["answer"] else "❌"
-            st.write(f"{icon} **{index + 1}. Correct answer:** {item['answer']} | Your answer: {selected}")
+            review_lines.append(
+                f"{icon} **{index + 1}. Correct answer:** {item['answer']} | Your answer: {selected}"
+            )
+        st.markdown("\n\n".join(review_lines))
 
 
 def render_performance_page() -> None:
@@ -1080,14 +1877,21 @@ def render_performance_page() -> None:
         return
     total_points = sum(attempt["score"] for attempt in attempts)
     total_questions = sum(attempt["total"] for attempt in attempts)
-    average = total_points / total_questions
+    average = total_points / total_questions if total_questions else 0
+    best_attempt = max(
+        attempts,
+        key=lambda item: (item["score"] / max(item["total"], 1), item["score"]),
+    )
     metric_columns = st.columns(3)
     with metric_columns[0]:
         render_metric_card("🔁", "Total attempts", str(len(attempts)), "Quiz sessions")
     with metric_columns[1]:
-        render_metric_card("🏆", "Best score", f"{max(item['score'] for item in attempts)}/{attempts[0]['total']}", "Personal best")
+        render_metric_card("🏆", "Best score", f"{best_attempt['score']}/{best_attempt['total']}", "Personal best")
     with metric_columns[2]:
         render_metric_card("🎯", "Average accuracy", f"{average:.0%}", "Across all quizzes")
+    import plotly.express as px
+    import plotly.graph_objects as go
+
     chart_columns = st.columns(2)
     with chart_columns[0]:
         score_chart = px.bar(
@@ -1128,21 +1932,79 @@ def render_performance_page() -> None:
         st.write(f"Attempt {len(attempts) - index + 1}: **{attempt['score']}/{attempt['total']}** ({attempt['score'] / attempt['total']:.0%})")
 
 
-def render_about_page() -> None:
-    st.header("ℹ️ About Project")
-    st.markdown(
-        """
-        **AI-Based Smart Study Assistant** is a beginner-friendly study companion
-        built with Python and Streamlit. It uses local text processing, so it
-        requires no paid APIs or API keys.
 
-        **Objectives**
-        - Turn study material into a concise revision summary.
-        - Identify useful topics and keywords.
-        - Create practice MCQs from the learner's own material.
-        - Track quiz performance across attempts.
-        """
-    )
+def _build_flashcards(sections: Dict[str, object]) -> List[Dict[str, str]]:
+    """Build active-recall flashcards from extracted definitions, topics, and takeaways."""
+    cards: List[Dict[str, str]] = []
+    seen_fronts = set()
+    for definition in sections.get("definitions", []) or []:
+        text_def = str(definition)
+        if " — " in text_def:
+            term, desc = text_def.split(" — ", 1)
+            key = term.lower().strip()
+            if key not in seen_fronts:
+                seen_fronts.add(key)
+                cards.append({"front": f"Define: {term.strip()}", "back": desc.strip()})
+    for topic in sections.get("topics", []) or []:
+        title = str(topic.get("title", "")).strip()
+        defn = str(topic.get("definition", "")).strip()
+        expl = topic.get("explanation", []) or []
+        back = defn or (" ".join(str(x) for x in expl[:2]))
+        if title and back and title.lower() not in seen_fronts:
+            seen_fronts.add(title.lower())
+            cards.append({"front": f"Explain: {title}", "back": back})
+    for idx, takeaway in enumerate(sections.get("key_takeaways", []) or [], start=1):
+        t_str = str(takeaway).strip()
+        if t_str and len(cards) < 12:
+            cards.append({"front": f"Key Concept #{idx}", "back": t_str})
+    return cards
+
+
+def render_flashcards_page() -> None:
+    st.header("🃏 Active Recall Flashcards")
+    sections = st.session_state.get("summary_sections", {})
+    if not st.session_state["notes"] or not sections:
+        st.info("Upload or paste study material (or click Load Sample Notes) first.")
+        return
+    cards = _build_flashcards(sections)
+    if not cards:
+        st.info("Not enough structured concepts were found to build flashcards.")
+        return
+    st.session_state.setdefault("flashcard_index", 0)
+    st.session_state.setdefault("flashcard_flipped", False)
+    idx = st.session_state["flashcard_index"] % len(cards)
+    card = cards[idx]
+
+    st.progress((idx + 1) / len(cards), text=f"Card {idx + 1} of {len(cards)}")
+    if st.session_state["flashcard_flipped"]:
+        st.markdown(
+            f'<div class="summary-card"><div class="eyebrow">ANSWER</div>'
+            f"<h3>{escape(card['front'])}</h3><p>{escape(card['back'])}</p></div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            f'<div class="summary-card"><div class="eyebrow">PROMPT · CLICK FLIP TO REVEAL</div>'
+            f"<h3>{escape(card['front'])}</h3><p>Think through your answer before flipping.</p></div>",
+            unsafe_allow_html=True,
+        )
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        if st.button("⬅️ Previous", use_container_width=True):
+            st.session_state["flashcard_index"] = (idx - 1) % len(cards)
+            st.session_state["flashcard_flipped"] = False
+            st.rerun()
+    with c2:
+        flip_label = "🙈 Hide Answer" if st.session_state["flashcard_flipped"] else "👀 Flip Card"
+        if st.button(flip_label, type="primary", use_container_width=True):
+            st.session_state["flashcard_flipped"] = not st.session_state["flashcard_flipped"]
+            st.rerun()
+    with c3:
+        if st.button("Next ➡️", use_container_width=True):
+            st.session_state["flashcard_index"] = (idx + 1) % len(cards)
+            st.session_state["flashcard_flipped"] = False
+            st.rerun()
 
 
 def main() -> None:
@@ -1153,17 +2015,15 @@ def main() -> None:
         st.Page(render_upload_page, title="Upload Study Material", icon="📤", url_path="upload"),
         st.Page(render_summary_page, title="AI Notes Summary", icon="📝", url_path="summary"),
         st.Page(render_topics_page, title="Important Topics", icon="🎯", url_path="topics"),
+        st.Page(render_flashcards_page, title="Flashcards", icon="🃏", url_path="flashcards"),
         st.Page(render_quiz_page, title="Quiz Generator", icon="🧠", url_path="quiz"),
         st.Page(render_performance_page, title="My Performance", icon="📈", url_path="performance"),
-        st.Page(render_about_page, title="About Project", icon="ℹ️", url_path="about"),
     ]
     navigation = st.navigation(pages, position="sidebar")
     with st.sidebar:
         st.markdown("## 📘 Smart Study Assistant")
         st.caption("Your focused learning workspace")
-    st.markdown('<div class="page-content">', unsafe_allow_html=True)
     navigation.run()
-    st.markdown("</div>", unsafe_allow_html=True)
 
 
 if __name__ == "__main__":
