@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI-Based Smart Study Assistant</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <aside class="sidebar" id="sidebar">
+    <div class="brand"><span class="brand-mark">📘</span><span>Smart Study<br>Assistant</span></div>
+    <button class="sidebar-close" id="sidebarClose" aria-label="Close sidebar">✕</button>
+    <nav class="navigation" aria-label="Main navigation">
+      <button class="nav-item active" data-page="dashboard">🏠 <span>Dashboard</span></button>
+      <button class="nav-item" data-page="upload">📤 <span>Upload Study Material</span></button>
+      <button class="nav-item" data-page="summary">📝 <span>AI Notes Summary</span></button>
+      <button class="nav-item" data-page="topics">🎯 <span>Important Topics</span></button>
+      <button class="nav-item" data-page="quiz">🧠 <span>Quiz Generator</span></button>
+      <button class="nav-item" data-page="performance">📈 <span>My Performance</span></button>
+      <button class="nav-item" data-page="about">ℹ️ <span>About Project</span></button>
+    </nav>
+  </aside>
+  <div class="sidebar-overlay" id="sidebarOverlay"></div>
+  <main class="main-content">
+    <header class="topbar">
+      <button class="hamburger" id="sidebarOpen" aria-label="Open sidebar">☰</button>
+      <span class="connection-status" id="connectionStatus">Connecting to Python...</span>
+    </header>
+    <section id="pageContent" class="page-content"></section>
+  </main>
+  <div id="toast" class="toast" role="status"></div>
+  <script src="app.js"></script>
+</body>
+</html>
